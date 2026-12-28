@@ -1,0 +1,6 @@
+/target/
+dist-release/
+.DS_Store
+*.log
+*.pck
+*.po

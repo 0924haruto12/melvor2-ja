@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run tests
+        run: cargo test --locked
+      - name: Build release
+        run: cargo build --release --locked
+      - name: Package zip
+        shell: pwsh
+        run: |
+          $safeRef = "${{ github.ref_name }}" -replace '/', '-'
+          New-Item -ItemType Directory -Force -Path dist-release/pkg | Out-Null
+          Copy-Item target/release/melvor2-ja.exe dist-release/pkg/
+          Copy-Item README.md, LICENSE dist-release/pkg/
+          Compress-Archive -Path dist-release/pkg/* -DestinationPath "dist-release/melvor2-ja-$safeRef-windows-x64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist-release/*.zip
+
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Run tests
+        run: cargo test --locked
+      - name: Build arm64 & x86_64
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+      - name: Create universal binary, ad-hoc sign, and package
+        run: |
+          SAFE_REF=$(echo "${{ github.ref_name }}" | tr '/' '-')
+          mkdir -p dist-release/pkg
+          lipo -create \
+            target/aarch64-apple-darwin/release/melvor2-ja \
+            target/x86_64-apple-darwin/release/melvor2-ja \
+            -output dist-release/pkg/melvor2-ja
+          chmod +x dist-release/pkg/melvor2-ja
+          codesign --force --sign - dist-release/pkg/melvor2-ja
+          cp packaging/install-mac.command dist-release/pkg/
+          chmod +x dist-release/pkg/install-mac.command
+          cp README.md LICENSE dist-release/pkg/
+          tar -czf "dist-release/melvor2-ja-${SAFE_REF}-macos-universal.tar.gz" -C dist-release/pkg .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: dist-release/*.tar.gz
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run tests
+        run: cargo test --locked
+      - name: Build release
+        run: cargo build --release --locked
+      - name: Package tar.gz
+        run: |
+          SAFE_REF=$(echo "${{ github.ref_name }}" | tr '/' '-')
+          mkdir -p dist-release/pkg
+          cp target/release/melvor2-ja README.md LICENSE dist-release/pkg/
+          chmod +x dist-release/pkg/melvor2-ja
+          tar -czf "dist-release/melvor2-ja-${SAFE_REF}-linux-x64.tar.gz" -C dist-release/pkg .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: dist-release/*.tar.gz
+
+  release:
+    needs: [build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
