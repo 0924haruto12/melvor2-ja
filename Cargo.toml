@@ -1,6 +1,6 @@
 [package]
 name = "melvor2-ja"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "Unofficial Melvor Idle 2 Japanese localization patcher (hash-keyed dictionary)"
 license = "MIT"

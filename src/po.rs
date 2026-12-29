@@ -331,7 +331,8 @@ pub fn is_generated_ja_po(bytes: &[u8]) -> bool {
 pub enum ItemNames {
     /// Japanese only. Used for translators' `export-po`.
     Japanese,
-    /// `鉄のブーツ(Iron Boots)`. Used for the installed `ja.po`.
+    /// `鉄のブーツ(Iron Boots)`, except for [`JaDict::japanese_only`] names.
+    /// Used for the installed `ja.po`.
     JapaneseWithEnglish,
 }
 
@@ -461,6 +462,7 @@ pub fn build_ja_po(
             Some(text) => {
                 stats.translated += 1;
                 if item_names == ItemNames::JapaneseWithEnglish
+                    && !dict.japanese_only.contains(&key)
                     && !text.contains(&entry.msgid)
                     && matcher.is_item_name(&entry)
                 {
@@ -739,6 +741,21 @@ msgstr[1] "{count} items"
                 "フー商人",
             ),
             ("Enemy.DisplayName", false, "Foo Wolf", "フー狼", "フー狼"),
+            // Marked as Japanese-only (food), both as an item and as its recipe.
+            (
+                "Item.DisplayName",
+                true,
+                "Foo Stew",
+                "フーのシチュー",
+                "フーのシチュー",
+            ),
+            (
+                "CookingRecipe.DisplayName",
+                false,
+                "Foo Stew",
+                "フーのシチュー",
+                "フーのシチュー",
+            ),
             // Already contains the English name.
             ("Item.DisplayName", true, "XP", "XP", "XP"),
         ];
@@ -748,6 +765,9 @@ msgstr[1] "{count} items"
             src.push_str(&named(comment, msgid, plural));
             let ctx = plural.then_some("PluralName");
             dict.entries.insert(entry_hash(ctx, msgid), ja.to_string());
+        }
+        for ctx in [None, Some("PluralName")] {
+            dict.japanese_only.insert(entry_hash(ctx, "Foo Stew"));
         }
         // An untranslated item stays empty instead of becoming "(English)".
         src.push_str(&named("Item.DisplayName", "Foo Unknown", true));

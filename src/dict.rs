@@ -3,7 +3,7 @@
 //! `ja_dict.json` stores only SHA-256-derived keys and Japanese translations;
 //! it never contains English `msgid` text.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -42,6 +42,10 @@ pub struct JaDict {
     pub plural_forms: String,
     pub source_game_version: String,
     pub hash_algorithm: String,
+    /// Keys of item names that never get their English name appended, because
+    /// the game shows them in a list too narrow for both languages (food).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub japanese_only: BTreeSet<String>,
     pub entries: BTreeMap<String, String>,
 }
 
@@ -75,6 +79,7 @@ impl JaDict {
             plural_forms: PLURAL_FORMS.to_string(),
             source_game_version: String::new(),
             hash_algorithm: HASH_ALGORITHM.to_string(),
+            japanese_only: BTreeSet::new(),
             entries: BTreeMap::new(),
         }
     }
@@ -490,6 +495,12 @@ mod tests {
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
             assert!(!v.is_empty(), "empty translation for {k}");
         }
+        assert!(!dict.japanese_only.is_empty());
+        for k in &dict.japanese_only {
+            let name = dict.entries.get(k).expect("japanese_only key has a name");
+            // Longer names push the buttons out of the food list.
+            assert!(name.chars().count() <= 9, "food name too long: {name}");
+        }
     }
 
     #[test]
@@ -638,6 +649,7 @@ mod tests {
 
         let mut existing = JaDict::empty_for_tests();
         existing.source_game_version = "1.2.3".to_string();
+        existing.japanese_only.insert(key("SYNTHETIC_SAME"));
         for (msgid, ja) in [
             ("SYNTHETIC_SAME", "同じ"),
             ("SYNTHETIC_EDITED", "古い訳"),
