@@ -1,6 +1,6 @@
 # Melvor Idle 2 日本語化 用語集・翻訳規約
 
-すべての翻訳ワーカーはこの用語集とフォーマット規約に**厳密に従って**翻訳してください。
+翻訳するときは、この用語集とフォーマット規約に従ってください。
 意味の曖昧さを避け、ゲーム内の文脈に合った自然な日本語訳にしてください。
 
 ---
@@ -12,6 +12,10 @@
 - NPCのクエスト会話はキャラクターに合わせた自然な口調（です・ます／だ・である／砕けた口調など）にする。
 - 半角英数字・パーセント・符号（`+5%`、`-10%`、`GP`、`XP`、`Lv`、`HP`）は原則半角で維持する。
 - 元の英語にある `\n` 改行の数・意味を維持する。
+- アイテム名は日本語だけを書く。ゲーム内の `鉄のブーツ(Iron Boots)` という表示の英語部分は、適用時にツールが付ける。
+- レシピ名・ショップの項目名は、作れる・買えるアイテムの名前と同じ訳にする。
+- 末尾のローマ数字や番号の前に空白を入れない（`ニワトリ小屋IV`、`スーパー伐採ポーションP1-A`）。
+- 名前の後ろの `(u)` は `（強化）`、`(c)` は `（コレクション）`、`(Lit)` は `（点火済み）`、`(Damaged)` は `（破損）` と訳し、前の部分は基本のアイテム名と同じ訳にする。
 
 ---
 
@@ -192,7 +196,86 @@
 | Magic (Logs/Tree) | マジック |
 | Redwood | レッドウッド |
 
-### 時間単位（`TimeUnitText.cs` 完全一致）
+### 固有名詞・揺れやすい言葉
+
+#### 人物・種族・組織
+| English | 日本語 |
+|---|---|
+| Morlin | モーリン |
+| Magnavous | マグナヴォス |
+| Whudgrath | ウドグラス |
+| Zotty | ゾティ |
+| Curo | クーロ |
+| Kajc | カイク |
+| Gloob | グルーブ |
+| Jass | ジャス |
+| Gol | ゴル |
+| Petal | ペタル |
+| Dixon | ディクソン |
+| Hapren | ハプレン |
+| Lira | リラ |
+| Talm | タルム |
+| Brunite | ブルナイト |
+| Koganusan | コガヌサン |
+| Oyadazminis | オヤダズミニス |
+| Redilok | レディロック |
+| Cintak | シンタク |
+| Joshry | ジョシュリー |
+| Soulsmith | ソウルスミス |
+| Ringleader | 首領 |
+| Golbin / Hobgolbin（原文の表記のまま） | ゴブリン / ホブゴブリン |
+| Torag | トラーグ |
+| Flamberian | フランベリア（人） |
+
+#### 地名
+| English | 日本語 |
+|---|---|
+| Azamire | アザミア |
+| Melvor（作中の都市） | メルヴォー |
+| Stoneway | ストーンウェイ |
+| Clearwater | クリアウォーター |
+| Respite | レスパイト |
+| Heartroad | ハートロード |
+| Broken Pass | ブロークンパス |
+| Perilous Peaks | ペリラスピークス |
+| Nalidasi | ナリダシ |
+| Misty Keep | ミスティキープ |
+| Ivory Athenaeum | 象牙の学術院 |
+| Windswept Shores | 風吹きすさぶ岸辺 |
+| Shallow Shores | 浅瀬の浜辺 |
+| Desert Plains | 砂漠の平原 |
+| Moonscarred Crater | 月痕のクレーター |
+| Deep Mine | 深層鉱山 |
+| Abyssal Vault | 深淵の宝物庫 |
+| Palace Vault | 王宮の宝物庫 |
+| Farmer's Market | 農民市場 |
+
+#### 訳が揺れやすい言葉
+| English | 日本語 |
+|---|---|
+| Category | カテゴリー |
+| Modifier | 補正値 |
+| Comfort | 快適さ |
+| Stirring | 攪拌 |
+| Food（人の食べ物） | 食料 |
+| Food（牧畜の動物） | 餌 |
+| Bait | 餌 |
+| Junk | ゴミ |
+| Grain Mill | 製粉所 |
+| Bonfire | 焚き火 |
+| Lantern | ランタン |
+| Logs | 原木 |
+| Bar(s)（アイテム） | インゴット |
+| Pickaxe | つるはし |
+| Heist | 強盗 |
+| Rare Event | レアイベント |
+| Astral | アストラル |
+| Studded | スタッズ |
+| Reinforced / Fortified（罠・狩猟道具） | 補強 / 強化 |
+| Reinforced / Bolstered / Fortified（斧・つるはし・釣り竿の部品） | 補強 / 強化 / 堅固 |
+| Early Access | 早期アクセス |
+
+### 時間単位（この表の訳をそのまま使う）
 | English | 日本語 |
 |---|---|
 | `{0} week` / `{0} weeks` | `{0}週間` |

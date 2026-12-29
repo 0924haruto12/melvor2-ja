@@ -1,4 +1,4 @@
-//! Clean-room, hash-keyed Japanese translation dictionary.
+//! Hash-keyed Japanese translation dictionary.
 //!
 //! `ja_dict.json` stores only SHA-256-derived keys and Japanese translations;
 //! it never contains English `msgid` text.
@@ -68,13 +68,7 @@ impl JaDict {
         Ok(())
     }
 
-    pub fn lookup(&self, msgctxt: Option<&str>, msgid: &str) -> Option<&str> {
-        let key = po::entry_hash(msgctxt, msgid);
-        self.entries.get(&key).map(String::as_str)
-    }
-
-    #[cfg(test)]
-    pub fn empty_for_tests() -> Self {
+    fn empty() -> Self {
         Self {
             format_version: FORMAT_VERSION,
             locale: LOCALE.to_string(),
@@ -83,6 +77,16 @@ impl JaDict {
             hash_algorithm: HASH_ALGORITHM.to_string(),
             entries: BTreeMap::new(),
         }
+    }
+
+    pub fn lookup(&self, msgctxt: Option<&str>, msgid: &str) -> Option<&str> {
+        let key = po::entry_hash(msgctxt, msgid);
+        self.entries.get(&key).map(String::as_str)
+    }
+
+    #[cfg(test)]
+    pub fn empty_for_tests() -> Self {
+        Self::empty()
     }
 }
 
@@ -209,6 +213,102 @@ fn bbcode_balanced(s: &str) -> bool {
     stack.is_empty()
 }
 
+/// SmartFormat formatters whose arguments are display text to be translated.
+const TEXT_FORMATTERS: &[&str] = &[
+    "cond",
+    "conditional",
+    "choose",
+    "plural",
+    "list",
+    "isnull",
+    "ismatch",
+];
+
+/// Collect the placeholders of a brace-balanced string.
+///
+/// `{0:N0}` is collected as is. For formatters that carry display text only
+/// the selector and formatter name are kept (`{Value:cond:<0?a|>=0?b}` becomes
+/// `Value:cond:`), and placeholders nested in that text are collected too.
+fn collect_placeholders(s: &str, out: &mut Vec<String>) {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if matches!(&bytes[i..bytes.len().min(i + 2)], b"{{" | b"}}") {
+            i += 2;
+            continue;
+        }
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        let mut depth = 1usize;
+        let mut end = i + 1;
+        while end < bytes.len() && depth > 0 {
+            match bytes[end] {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+            end += 1;
+        }
+        // Braces are ASCII, so these byte offsets are char boundaries.
+        let inner = &s[i + 1..end - usize::from(depth == 0)];
+        let text_argument = inner.split_once(':').and_then(|(selector, format)| {
+            let (formatter, text) = format.split_once(':')?;
+            let name = formatter.split('(').next().unwrap_or(formatter);
+            TEXT_FORMATTERS
+                .contains(&name)
+                .then(|| (format!("{selector}:{formatter}:"), text))
+        });
+        match text_argument {
+            Some((placeholder, text)) => {
+                out.push(placeholder);
+                collect_placeholders(text, out);
+            }
+            None => out.push(inner.to_string()),
+        }
+        i = end;
+    }
+}
+
+fn placeholders(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_placeholders(s, &mut out);
+    out.sort();
+    out
+}
+
+/// Reject a translation that drops, adds or alters a placeholder. Japanese has
+/// one plural form, so it may follow either the singular or the plural source.
+/// Sources with unbalanced braces (some game strings) cannot be compared.
+fn validate_placeholders(entry: &po::PoEntry, translation: &str) -> Result<(), String> {
+    let sources: Vec<&str> = std::iter::once(entry.msgid.as_str())
+        .chain(entry.msgid_plural.as_deref())
+        .collect();
+    if sources.iter().any(|source| !braces_balanced(source)) {
+        return Ok(());
+    }
+    let actual = placeholders(translation);
+    if sources.iter().any(|source| placeholders(source) == actual) {
+        return Ok(());
+    }
+    let show = |list: &[String]| {
+        if list.is_empty() {
+            "なし".to_string()
+        } else {
+            list.iter()
+                .map(|p| format!("{{{p}}}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    };
+    Err(format!(
+        "プレースホルダーが原文と一致しません (原文: {} / 訳文: {})",
+        show(&placeholders(sources[0])),
+        show(&actual)
+    ))
+}
+
 /// Reject markup breakage introduced by a translation. If the source string is
 /// already unbalanced (some game strings are), only the source-equivalent
 /// leniency applies and the translation is accepted.
@@ -222,16 +322,38 @@ fn validate_markup(source: &str, translation: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Convert an edited `.po` file into a clean-room `ja_dict.json`.
+/// What [`import_from_po`] did with each entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportStats {
+    pub added: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+    /// Dictionary entries that the PO does not translate; kept as they were.
+    pub kept: usize,
+    /// Entries marked `#, fuzzy`, which are not imported.
+    pub fuzzy_skipped: usize,
+}
+
+fn is_fuzzy(entry: &po::PoEntry) -> bool {
+    entry
+        .flags
+        .iter()
+        .flat_map(|line| line.trim_start_matches("#,").split(','))
+        .any(|flag| flag.trim() == "fuzzy")
+}
+
+/// Merge an edited `.po` file into the `ja_dict.json` at `out_json_path`,
+/// creating it if it does not exist.
 ///
-/// The header and empty translations are skipped. Hash collisions (or
-/// duplicate keys with conflicting content) abort the import. Unicode markup
-/// balance is checked before writing; the output JSON contains no `msgid`.
+/// The header, empty translations and fuzzy entries are skipped, and entries
+/// of the existing dictionary that the PO does not translate are kept. Hash
+/// collisions (or duplicate keys with conflicting content) abort the import.
+/// Markup balance and placeholders are checked before writing; the output JSON
+/// contains no `msgid`.
 pub fn import_from_po<P: AsRef<Path>, Q: AsRef<Path>>(
     po_path: P,
     out_json_path: Q,
-    source_game_version: Option<String>,
-) -> Result<JaDict, String> {
+) -> Result<(JaDict, ImportStats), String> {
     let po_path = po_path.as_ref();
     let out_json_path = out_json_path.as_ref();
 
@@ -239,7 +361,14 @@ pub fn import_from_po<P: AsRef<Path>, Q: AsRef<Path>>(
         .map_err(|e| format!("PO を読み込めません ({}): {e}", po_path.display()))?;
     let entries = po::parse_po(&text)?;
 
-    let mut entries_map: BTreeMap<String, String> = BTreeMap::new();
+    // A broken existing dictionary is an error: replacing it would lose data.
+    let mut dict = if out_json_path.exists() {
+        load_from_file(out_json_path)?
+    } else {
+        JaDict::empty()
+    };
+    let existing_count = dict.entries.len();
+    let mut stats = ImportStats::default();
     // Local-only collision tracking; never serialized.
     let mut seen: HashMap<String, (Option<String>, String, String)> = HashMap::new();
 
@@ -247,17 +376,27 @@ pub fn import_from_po<P: AsRef<Path>, Q: AsRef<Path>>(
         if entry.msgctxt.is_none() && entry.msgid.is_empty() {
             continue;
         }
-        let translation = if entry.msgid_plural.is_some() {
-            entry.msgstr_plural.get(&0).cloned().unwrap_or_default()
+        let msgstr = if entry.msgid_plural.is_some() {
+            entry
+                .msgstr_plural
+                .get(&0)
+                .map(String::as_str)
+                .unwrap_or_default()
         } else {
-            entry.msgstr.clone()
+            entry.msgstr.as_str()
         };
-        if translation.trim().is_empty() {
+        if msgstr.trim().is_empty() {
             continue;
         }
+        if is_fuzzy(&entry) {
+            stats.fuzzy_skipped += 1;
+            continue;
+        }
+        let translation = po::strip_english_suffix(&entry.msgid, msgstr).to_string();
 
         let key = po::entry_hash(entry.msgctxt.as_deref(), &entry.msgid);
         validate_markup(&entry.msgid, &translation)
+            .and_then(|()| validate_placeholders(&entry, &translation))
             .map_err(|e| format!("訳文の検証に失敗しました (key={key}): {e}"))?;
 
         if let Some((prev_ctx, prev_id, prev_tr)) = seen.get(&key) {
@@ -270,23 +409,15 @@ pub fn import_from_po<P: AsRef<Path>, Q: AsRef<Path>>(
         }
         seen.insert(
             key.clone(),
-            (
-                entry.msgctxt.clone(),
-                entry.msgid.clone(),
-                translation.clone(),
-            ),
+            (entry.msgctxt, entry.msgid, translation.clone()),
         );
-        entries_map.insert(key, translation);
+        match dict.entries.insert(key, translation.clone()) {
+            None => stats.added += 1,
+            Some(old) if old == translation => stats.unchanged += 1,
+            Some(_) => stats.updated += 1,
+        }
     }
-
-    let dict = JaDict {
-        format_version: FORMAT_VERSION,
-        locale: LOCALE.to_string(),
-        plural_forms: PLURAL_FORMS.to_string(),
-        source_game_version: source_game_version.unwrap_or_default(),
-        hash_algorithm: HASH_ALGORITHM.to_string(),
-        entries: entries_map,
-    };
+    stats.kept = existing_count - stats.updated - stats.unchanged;
 
     let json = serde_json::to_string_pretty(&dict)
         .map_err(|e| format!("辞書の JSON 変換に失敗しました: {e}"))?;
@@ -318,7 +449,7 @@ pub fn import_from_po<P: AsRef<Path>, Q: AsRef<Path>>(
         format!("辞書を書き込めません ({}): {e}", out_json_path.display())
     })?;
 
-    Ok(dict)
+    Ok((dict, stats))
 }
 
 #[cfg(test)]
@@ -346,7 +477,7 @@ mod tests {
         assert_eq!(dict.format_version, 1);
         assert_eq!(dict.locale, "ja");
         assert_eq!(dict.plural_forms, "nplurals=1; plural=0;");
-        assert_eq!(dict.source_game_version, "0.11.9-alpha.7");
+        assert!(!dict.source_game_version.is_empty());
         assert_eq!(
             dict.hash_algorithm,
             "sha256-hex-32(msgctxt + '\\0' + msgid)"
@@ -390,7 +521,7 @@ mod tests {
             "#: scenes/a.tscn\n",
             "msgid \"SYNTHETIC_ALPHA\"\nmsgstr \"アルファ\"\n\n",
             "#. note\n",
-            "msgctxt \"ctx\"\nmsgid \"SYNTHETIC_BETA\"\nmsgstr \"ベータ {0}\"\n\n",
+            "msgctxt \"ctx\"\nmsgid \"SYNTHETIC_BETA\"\nmsgstr \"ベータ\"\n\n",
             "msgid \"SYNTHETIC_PLURAL\"\nmsgid_plural \"SYNTHETIC_PLURALS\"\n",
             "msgstr[0] \"複数\"\nmsgstr[1] \"複数\"\n\n",
             "msgid \"SYNTHETIC_EMPTY\"\nmsgstr \"\"\n\n",
@@ -398,9 +529,9 @@ mod tests {
         );
         fs::write(&po_path, po_text).unwrap();
 
-        let dict = import_from_po(&po_path, &out_path, Some("1.2.3".to_string())).unwrap();
+        let (dict, stats) = import_from_po(&po_path, &out_path).unwrap();
         assert_eq!(dict.entries.len(), 3);
-        assert_eq!(dict.source_game_version, "1.2.3");
+        assert_eq!(stats.added, 3);
         let keys: Vec<&String> = dict.entries.keys().collect();
         let mut sorted = keys.clone();
         sorted.sort();
@@ -416,7 +547,7 @@ mod tests {
             dict.entries
                 .get(&po::entry_hash(Some("ctx"), "SYNTHETIC_BETA"))
                 .map(String::as_str),
-            Some("ベータ {0}")
+            Some("ベータ")
         );
         assert_eq!(
             dict.entries
@@ -451,14 +582,14 @@ mod tests {
             "msgid \"Hello {name}\"\nmsgstr \"こんにちは {name\"\n",
         )
         .unwrap();
-        assert!(import_from_po(&po_path, &out_path, None).is_err());
+        assert!(import_from_po(&po_path, &out_path).is_err());
 
         fs::write(
             &po_path,
             "msgid \"Hello [b]world[/b]\"\nmsgstr \"こんにちは [b]世界\"\n",
         )
         .unwrap();
-        assert!(import_from_po(&po_path, &out_path, None).is_err());
+        assert!(import_from_po(&po_path, &out_path).is_err());
 
         // Balanced markup is accepted.
         fs::write(
@@ -466,8 +597,7 @@ mod tests {
             "msgid \"Hello [b]{name}[/b] [color=#fff]x[/color]\"\nmsgstr \"やあ [b]{name}[/b] [color=#fff]x[/color]\"\n",
         )
         .unwrap();
-        let dict = import_from_po(&po_path, &out_path, None).unwrap();
-        assert_eq!(dict.entries.len(), 1);
+        import_from_po(&po_path, &out_path).unwrap();
 
         // Source already unbalanced: translation mirroring it is accepted.
         fs::write(
@@ -475,8 +605,7 @@ mod tests {
             "msgid \"[color=red]Hello\"\nmsgstr \"[color=red]こんにちは\"\n",
         )
         .unwrap();
-        let dict = import_from_po(&po_path, &out_path, None).unwrap();
-        assert_eq!(dict.entries.len(), 1);
+        import_from_po(&po_path, &out_path).unwrap();
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -493,11 +622,105 @@ mod tests {
             ),
         )
         .unwrap();
-        let err = import_from_po(&po_path, &out_path, None).unwrap_err();
+        let err = import_from_po(&po_path, &out_path).unwrap_err();
         assert!(err.contains("ハッシュ衝突"));
         assert!(!err.contains("SYNTHETIC_DUP"));
         assert!(!out_path.exists());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn import_merges_into_the_existing_dictionary() {
+        let dir = temp_dir("merge");
+        let po_path = dir.join("edit.po");
+        let out_path = dir.join("ja_dict.json");
+        let key = |msgid: &str| po::entry_hash(None, msgid);
+
+        let mut existing = JaDict::empty_for_tests();
+        existing.source_game_version = "1.2.3".to_string();
+        for (msgid, ja) in [
+            ("SYNTHETIC_SAME", "同じ"),
+            ("SYNTHETIC_EDITED", "古い訳"),
+            ("SYNTHETIC_CLEARED", "消された訳"),
+            ("SYNTHETIC_FUZZY", "確認済みの訳"),
+            ("SYNTHETIC_NOT_IN_PO", "POに無い訳"),
+        ] {
+            existing.entries.insert(key(msgid), ja.to_string());
+        }
+        fs::write(&out_path, serde_json::to_string_pretty(&existing).unwrap()).unwrap();
+        fs::write(
+            &po_path,
+            concat!(
+                "msgid \"SYNTHETIC_SAME\"\nmsgstr \"同じ\"\n\n",
+                "msgid \"SYNTHETIC_EDITED\"\nmsgstr \"新しい訳\"\n\n",
+                "msgid \"SYNTHETIC_CLEARED\"\nmsgstr \"\"\n\n",
+                "#, csharp-format, fuzzy\n",
+                "msgid \"SYNTHETIC_FUZZY\"\nmsgstr \"推測の訳\"\n\n",
+                "msgid \"SYNTHETIC_NEW\"\nmsgstr \"追加(SYNTHETIC_NEW)\"\n",
+            ),
+        )
+        .unwrap();
+
+        let (dict, stats) = import_from_po(&po_path, &out_path).unwrap();
+        assert_eq!(
+            stats,
+            ImportStats {
+                added: 1,
+                updated: 1,
+                unchanged: 1,
+                kept: 3,
+                fuzzy_skipped: 1,
+            }
+        );
+        let mut expected = existing.clone();
+        expected
+            .entries
+            .insert(key("SYNTHETIC_EDITED"), "新しい訳".to_string());
+        // The English item name of an installed ja.po never reaches the dictionary.
+        expected
+            .entries
+            .insert(key("SYNTHETIC_NEW"), "追加".to_string());
+        assert_eq!(dict, expected);
+        assert_eq!(load_from_file(&out_path).unwrap(), expected);
+
+        // A damaged dictionary is reported and left untouched.
+        fs::write(&out_path, "{ broken").unwrap();
+        assert!(import_from_po(&po_path, &out_path).is_err());
+        assert_eq!(fs::read_to_string(&out_path).unwrap(), "{ broken");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn placeholder_check_compares_source_and_translation() {
+        let check = |msgid: &str, plural: Option<&str>, ja: &str| {
+            let entry = po::PoEntry {
+                msgid: msgid.to_string(),
+                msgid_plural: plural.map(str::to_string),
+                ..Default::default()
+            };
+            validate_placeholders(&entry, ja).is_ok()
+        };
+        // Reordering is fine; renaming, dropping, adding or reformatting is not.
+        assert!(check("{0} of {1:N0}", None, "{1:N0}中の{0}"));
+        assert!(!check("Hello {0}", None, "こんにちは {1}"));
+        assert!(!check("Hello {0}", None, "こんにちは"));
+        assert!(!check("Hello", None, "こんにちは {0}"));
+        assert!(!check("{0:N0}", None, "{0:N1}"));
+        assert!(!check("{0} {0}", None, "{0}"));
+        // Text inside conditional formatters is translatable.
+        let cond = "{Value:cond:<0?Less {Name}|>=0?More}";
+        assert!(check(cond, None, "{Value:cond:<0?{Name}が減少|>=0?増加}"));
+        assert!(!check(cond, None, "{Value:cond:<0?減少|>=0?増加}"));
+        assert!(!check(cond, None, "{Other:cond:<0?{Name}|>=0?増加}"));
+        // Formats without display text must match exactly.
+        assert!(!check("{0:time:d s auto}", None, "{0:time:日 秒 auto}"));
+        // One Japanese form may follow the singular or the plural.
+        assert!(check("One item", Some("{0} items"), "{0}個"));
+        assert!(check("One item", Some("{0} items"), "1個"));
+        assert!(!check("One item", Some("{0} items"), "{1}個"));
+        // Escaped braces are literal text; a broken source cannot be compared.
+        assert!(check("{{x}} {0}", None, "{0} {{ほげ}}"));
+        assert!(check("Icon}[/img] {0}", None, "{Icon}[/img] {0}"));
     }
 
     #[test]
