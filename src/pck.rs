@@ -137,22 +137,32 @@ fn read_u64_from<R: Read>(reader: &mut R, what: &str) -> Result<u64, String> {
 #[derive(Debug, Clone)]
 pub struct PckIndex {
     path: PathBuf,
+    /// Where the PCK starts in `path`; non-zero when embedded in an executable.
+    start: u64,
     header: PckHeader,
     entries: Vec<PckEntry>,
 }
 
 impl PckIndex {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        Self::open_at(path, 0)
+    }
+
+    /// Open a PCK that begins at byte `start` of `path`.
+    pub fn open_at<P: AsRef<Path>>(path: P, start: u64) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
         let mut file =
             File::open(&path).map_err(|e| format!("PCK を開けません ({}): {e}", path.display()))?;
         let file_len = file
             .metadata()
             .map_err(|e| format!("PCK の情報を取得できません ({}): {e}", path.display()))?
-            .len();
+            .len()
+            .saturating_sub(start);
         if file_len < HEADER_SIZE as u64 {
             return Err(format!("PCK ヘッダが短すぎます ({} バイト)", file_len));
         }
+        file.seek(SeekFrom::Start(start))
+            .map_err(|e| format!("PCK の先頭へ移動できません: {e}"))?;
         let mut raw_hdr = [0u8; HEADER_SIZE];
         file.read_exact(&mut raw_hdr)
             .map_err(|e| format!("PCK ヘッダを読み込めません: {e}"))?;
@@ -163,7 +173,7 @@ impl PckIndex {
                 header.dir_offset
             ));
         }
-        file.seek(SeekFrom::Start(header.dir_offset))
+        file.seek(SeekFrom::Start(start + header.dir_offset))
             .map_err(|e| format!("PCK のディレクトリ位置へ移動できません: {e}"))?;
         let mut reader = BufReader::new(file);
         let count = read_u32_from(&mut reader, "ファイル数")?;
@@ -200,6 +210,7 @@ impl PckIndex {
         }
         Ok(Self {
             path,
+            start,
             header,
             entries,
         })
@@ -237,7 +248,8 @@ impl PckIndex {
         let abs_start = self
             .header
             .file_base
-            .checked_add(entry.offset)
+            .checked_add(self.start)
+            .and_then(|base| base.checked_add(entry.offset))
             .ok_or_else(|| {
                 format!(
                     "PCK エントリ {} のオフセットがオーバーフローしました",

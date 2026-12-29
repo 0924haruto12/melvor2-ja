@@ -1,16 +1,16 @@
 # melvor2-ja — Melvor Idle 2 日本語化パッチ
 
-[Melvor Idle 2: A RuneScape Adventure](https://store.steampowered.com/app/3218350/)（確認済みバージョン: `0.11.9-alpha.7` / Godot 4.8）に日本語ロケール（`res://Locale/ja.po`）を追加する非公式パッチツールです。
+[Melvor Idle 2: A RuneScape Adventure](https://store.steampowered.com/app/3218350/)（確認済みバージョン: `0.11.9-alpha.7` / Godot 4.8）に日本語ロケールを追加する非公式パッチツールです。
 
-> [!WARNING]
-> **Windows 版は現在使えません。** Windows 版のゲームは、データが `Melvor2.pck` ではなく `Melvor2.exe` に埋め込まれています。このツールは対象を見つけられず、エラーで止まります（2026-12-29 に v1.1.1 を実際のゲームで確認。v1.1.0 も同じ仕組みです）。ゲームのファイルは変更されません。対応版を準備しています。
+> [!NOTE]
+> Windows 版は **v1.1.2 以降**を使ってください。v1.1.1 以前は、Windows 版のゲームを見つけられずエラーで止まります。
 >
-> Linux / Steam Deck 版は、実際のゲームではまだ確認していません。同じ理由で使えない可能性があります。
+> Linux / Steam Deck 版は、実際のゲームではまだ確認していません。
 
-- **単体実行バイナリ（Python 不要）**: macOS で動作確認済みです。Windows は現在使えません。Linux（Steam Deck）は未確認です
-- **Steam 自動検出＆外部バックアップ**: ゲームフォルダ外に安全にバックアップし、いつでも元に戻せます
+- **単体実行バイナリ（Python 不要）**: Windows / macOS / Linux（Steam Deck）対応
+- **Steam 自動検出**: Steam のライブラリからゲームを探します。いつでも元の英語に戻せます
 - **アイテム名は日英併記**: `鉄のブーツ(Iron Boots)` の形で表示するので、英語の攻略情報と照らし合わせられます（食べ物は日本語だけです）
-- **英語原文を含まない辞書**: 配布物にはゲームの英語原文やアセットを含めていません。原文の SHA-256 ハッシュをキーにした日本語の辞書と、手元の `Melvor2.pck` にある `Locale/en_GB.po` から `Locale/ja.po` を作ります。ゲーム更新で新しく増えた文章は、辞書に訳が入るまで英語のまま表示されます
+- **英語原文を含まない辞書**: 配布物にはゲームの英語原文やアセットを含めていません。原文の SHA-256 ハッシュをキーにした日本語の辞書と、手元のゲームに入っている英語の文章から、日本語の翻訳ファイルを作ります。ゲーム更新で新しく増えた文章は、辞書に訳が入るまで英語のまま表示されます
 
 ---
 
@@ -18,11 +18,17 @@
 
 > 事前にゲームを終了してから実行してください。
 
-> 元の `Melvor2.pck`（約 550 MB）を丸ごとバックアップするため、その分の容量を使い続けます。適用中は、一時ファイル用にゲームのあるドライブにもさらに約 550 MB の空きが必要です。
+### 適用のしくみ
+ゲームのデータの置き場所が環境によって違うため、ツールが自動で方式を選びます。
+
+| ゲームのデータ | 適用方法 | 必要な空き容量 |
+|---|---|---|
+| 実行ファイルに埋め込み（Windows 版） | 実行ファイルと同じフォルダに `melvor2-ja.po` と `override.cfg` を置きます。ゲーム本体は変更しません | 約 3 MB |
+| 別ファイルの `Melvor2.pck`（macOS 版） | `Melvor2.pck` をバックアップしてから書き換えます | バックアップに約 550 MB、適用中はさらに約 550 MB |
+
+Linux 版は、どちらの置き方でも動くように作っています。
 
 ### Windows
-**現在使えません。** 対応版の公開後は、次の手順で使えるようになる予定です。
-
 1. Releases から `melvor2-ja-v*-windows-x64.zip` をダウンロードし、展開します。
 2. `melvor2-ja.exe` をダブルクリックします。
 3. メニューから **`1. 日本語化を適用`** を選択します。
@@ -57,7 +63,7 @@
 ## コマンドライン（CLI）オプション
 
 ```bash
-# 状態確認（ゲームパス・バージョン・パッチ適用状況・バックアップ有無）
+# 状態確認（ゲームの場所・バージョン・適用状況など）
 melvor2-ja status [--pck <path>]
 
 # 日本語化を適用（Steam 自動検出、確認スキップ可）
@@ -67,14 +73,17 @@ melvor2-ja install [--pck <path>] [--dict <ja_dict.json>] [--yes]
 melvor2-ja restore [--pck <path>] [--force]
 ```
 
-`--pck` には `Melvor2.pck` のパス、`Melvor2.app`、または `Melvor Idle 2` フォルダを指定できます。
+`--pck` には `Melvor Idle 2` フォルダ、`Melvor2.exe`、`Melvor2.app`、`Melvor2.pck` のどれかを指定できます。
 
 ### Steam アップデート後・アンインストール方法
-- ゲームのアップデートで英語に戻った場合は、再度 `melvor2-ja install` を実行してください。新しい `Melvor2.pck` を自動でバックアップした上で、`ja.po` を再生成して適用します。
-- 元に戻すには `melvor2-ja restore` を実行するか、Steam の「インストール済みファイル」→「ゲームファイルの整合性を確認」を行ってください。
+- ゲームがアップデートされたら、もう一度 `melvor2-ja install`（メニューの **`1. 日本語化を適用`**）を実行してください。新しい英語の文章に合わせて翻訳ファイルを作り直します。
+- 元に戻すには `melvor2-ja restore`（メニューの **`3. 元の英語状態へ復元`**）を実行します。
+  - Windows 版は、ゲームのフォルダから `melvor2-ja.po` と `override.cfg` を手で消しても戻せます。Steam の「ゲームファイルの整合性を確認」では消えない可能性があります。
+  - macOS 版は、Steam の「インストール済みファイル」→「ゲームファイルの整合性を確認」でも戻せます。
 - ゲームに公式の日本語データなど、このツール以外の日本語データが入っている場合は、上書きせずに中止します。
+- ゲームのフォルダに、このツール以外が作った `override.cfg` がある場合も、上書きせずに中止します。
 - macOS では、日本語化した状態だと `Melvor2.app` の署名検証（`codesign --verify`）が失敗します。アプリ内の `Melvor2.pck` を書き換えるためで、復元すれば元に戻ります。
-- バックアップの保存先（不要になったら、復元後にフォルダごと削除できます）:
+- `Melvor2.pck` を書き換えた場合のバックアップの保存先（不要になったら、復元後にフォルダごと削除できます）:
   - Windows: `%LOCALAPPDATA%\melvor2-ja-patcher\backups\`
   - macOS: `~/Library/Application Support/melvor2-ja-patcher/backups/`
   - Linux: `~/.local/share/melvor2-ja-patcher/backups/`
@@ -88,8 +97,8 @@ melvor2-ja restore [--pck <path>] [--force]
 本リポジトリの `data/ja_dict.json` には英語原文（`msgid`）を含めていません。翻訳を編集する場合は、ご自身のゲーム環境からローカルで `.po` を生成して編集し、PR にはハッシュ化後の `data/ja_dict.json` のみをコミットしてください。
 
 ```bash
-# 1. 手元の Melvor2.pck から編集用 ja.po を生成（英語原文を含むので Git にコミットしないこと）
-melvor2-ja export-po --pck "<Melvor2.pckのパス>" --out ./ja.po
+# 1. 手元のゲームから編集用 ja.po を生成（英語原文を含むので Git にコミットしないこと）
+melvor2-ja export-po --pck "<Melvor Idle 2 フォルダのパス>" --out ./ja.po
 
 # 2. Poedit 等で ja.po を編集した後、訳を ja_dict.json へ反映
 melvor2-ja import-po --po ./ja.po --out ./data/ja_dict.json
