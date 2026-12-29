@@ -1,12 +1,53 @@
-//! Steam library discovery and `Melvor2.pck` path resolution.
+//! Steam library discovery and game data resolution.
 
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::embedded::find_embedded_pck;
+use crate::pck::PckIndex;
+
 pub const GAME_DIR_NAME: &str = "Melvor Idle 2";
 pub const GAME_PCK_NAME: &str = "Melvor2.pck";
 pub const APP_BUNDLE_PCK: &str = "Melvor2.app/Contents/Resources/Melvor2.pck";
+/// Executables that may embed the game data (Windows, then Linux export names).
+pub const GAME_EXE_NAMES: [&str; 3] = ["Melvor2.exe", "Melvor2.x86_64", "Melvor2"];
+
+/// Where a copy of the game keeps its data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GameData {
+    /// A separate `Melvor2.pck`, patched in place after a backup.
+    Pck(PathBuf),
+    /// Data embedded in the executable, which is never modified.
+    Embedded { exe: PathBuf, start: u64 },
+}
+
+impl GameData {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Pck(path) | Self::Embedded { exe: path, .. } => path,
+        }
+    }
+
+    pub fn open_index(&self) -> Result<PckIndex, String> {
+        match self {
+            Self::Pck(path) => PckIndex::open(path),
+            Self::Embedded { exe, start } => PckIndex::open_at(exe, *start),
+        }
+    }
+}
+
+fn embedded_in_dir(dir: &Path) -> Result<Option<GameData>, String> {
+    for name in GAME_EXE_NAMES {
+        let exe = dir.join(name);
+        if exe.is_file() {
+            if let Some(start) = find_embedded_pck(&exe)? {
+                return Ok(Some(GameData::Embedded { exe, start }));
+            }
+        }
+    }
+    Ok(None)
+}
 
 /// Unescape VDF string contents: `\\` -> `\`, `\"` -> `"`.
 pub fn unescape_vdf(raw: &str) -> String {
@@ -215,22 +256,29 @@ fn libraries_from_root(root: &Path) -> Vec<PathBuf> {
     dedupe_paths(libs)
 }
 
-fn pck_candidates_in_library(library: &Path) -> Vec<PathBuf> {
+fn game_data_in_library(library: &Path) -> Vec<GameData> {
     let game_dir = library.join("steamapps").join("common").join(GAME_DIR_NAME);
-    vec![game_dir.join(GAME_PCK_NAME), game_dir.join(APP_BUNDLE_PCK)]
+    // Godot prefers embedded data over a `.pck` next to the executable.
+    if let Ok(Some(found)) = embedded_in_dir(&game_dir) {
+        return vec![found];
+    }
+    [game_dir.join(GAME_PCK_NAME), game_dir.join(APP_BUNDLE_PCK)]
+        .into_iter()
+        .filter(|path| path.is_file())
+        .map(GameData::Pck)
+        .collect()
 }
 
-fn detect_in_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+fn detect_in_roots(roots: &[PathBuf]) -> Vec<GameData> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
     for root in roots {
         for library in libraries_from_root(root) {
-            for candidate in pck_candidates_in_library(&library) {
-                if candidate.is_file() {
-                    let key = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
-                    if seen.insert(key) {
-                        found.push(candidate);
-                    }
+            for data in game_data_in_library(&library) {
+                let key =
+                    fs::canonicalize(data.path()).unwrap_or_else(|_| data.path().to_path_buf());
+                if seen.insert(key) {
+                    found.push(data);
                 }
             }
         }
@@ -238,13 +286,36 @@ fn detect_in_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
     found
 }
 
-/// Detect existing `Melvor2.pck` files across all known Steam libraries.
-pub fn detect_pck_paths() -> Vec<PathBuf> {
+/// Detect installed copies of the game across all known Steam libraries.
+pub fn detect_game_data() -> Vec<GameData> {
     detect_in_roots(&steam_roots())
 }
 
+/// Resolve a `.pck`, a game executable, `Melvor2.app`, or the game directory.
+pub fn resolve_game_data(input: &Path) -> Result<GameData, String> {
+    if input.is_dir() {
+        if let Some(found) = embedded_in_dir(input)? {
+            return Ok(found);
+        }
+    } else if input.is_file() {
+        if let Some(start) = find_embedded_pck(input)? {
+            return Ok(GameData::Embedded {
+                exe: input.to_path_buf(),
+                start,
+            });
+        }
+    }
+    resolve_pck_path(input).map(GameData::Pck)
+}
+
+/// Like [`resolve_game_data`], but allows a missing or corrupted `.pck`, so that
+/// `restore` can recover it from backup.
+pub fn resolve_game_data_for_restore(input: &Path) -> Result<GameData, String> {
+    resolve_game_data(input).or_else(|_| resolve_pck_path_allow_missing(input).map(GameData::Pck))
+}
+
 /// Resolve a `.pck` file, `Melvor2.app` bundle, or game directory to `Melvor2.pck`.
-pub fn resolve_pck_path(input: &Path) -> Result<PathBuf, String> {
+fn resolve_pck_path(input: &Path) -> Result<PathBuf, String> {
     if input.is_file() {
         let is_pck = input
             .extension()
@@ -253,7 +324,10 @@ pub fn resolve_pck_path(input: &Path) -> Result<PathBuf, String> {
         if is_pck {
             return Ok(input.to_path_buf());
         }
-        return Err(format!("PCK ファイルではありません: {}", input.display()));
+        return Err(format!(
+            "ゲームのデータが入ったファイルではありません: {}",
+            input.display()
+        ));
     }
     if input.is_dir() {
         let candidates = [
@@ -274,7 +348,7 @@ pub fn resolve_pck_path(input: &Path) -> Result<PathBuf, String> {
             }
         }
         return Err(format!(
-            "指定されたフォルダ内に {GAME_PCK_NAME} が見つかりません: {}",
+            "指定されたフォルダ内にゲームのデータが見つかりません: {}",
             input.display()
         ));
     }
@@ -283,7 +357,7 @@ pub fn resolve_pck_path(input: &Path) -> Result<PathBuf, String> {
 
 /// Resolve a `.pck` path for `restore`, allowing the target `.pck` to be missing
 /// or corrupted so it can be recovered from backup.
-pub fn resolve_pck_path_allow_missing(input: &Path) -> Result<PathBuf, String> {
+fn resolve_pck_path_allow_missing(input: &Path) -> Result<PathBuf, String> {
     if let Ok(resolved) = resolve_pck_path(input) {
         return Ok(resolved);
     }
@@ -313,6 +387,7 @@ pub fn resolve_pck_path_allow_missing(input: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::embedded::test_support::build_pe;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -433,8 +508,32 @@ mod tests {
         let found = detect_in_roots(&[root.clone(), root.clone()]);
         assert_eq!(
             found,
-            vec![game.join(GAME_PCK_NAME), resources2.join(GAME_PCK_NAME)]
+            vec![
+                GameData::Pck(game.join(GAME_PCK_NAME)),
+                GameData::Pck(resources2.join(GAME_PCK_NAME))
+            ]
         );
+
+        // Windows layout: the data is inside the executable, which wins over a stray .pck.
+        let exe = game.join("Melvor2.exe");
+        fs::write(&exe, build_pe(b"GDPC")).unwrap();
+        let embedded = GameData::Embedded {
+            exe: exe.clone(),
+            start: 0x400,
+        };
+        assert_eq!(detect_in_roots(std::slice::from_ref(&root))[0], embedded);
+        assert_eq!(resolve_game_data(&game).unwrap(), embedded);
+        assert_eq!(resolve_game_data(&exe).unwrap(), embedded);
+        assert_eq!(resolve_game_data_for_restore(&game).unwrap(), embedded);
+
+        // An executable without embedded data falls back to the .pck.
+        fs::write(&exe, build_pe(b"none")).unwrap();
+        let pck = GameData::Pck(game.join(GAME_PCK_NAME));
+        assert_eq!(resolve_game_data(&game).unwrap(), pck);
+        assert!(resolve_game_data(&exe).is_err());
+        fs::remove_file(game.join(GAME_PCK_NAME)).unwrap();
+        assert!(resolve_game_data(&game).is_err());
+        assert_eq!(resolve_game_data_for_restore(&game).unwrap(), pck);
         let _ = fs::remove_dir_all(dir);
     }
 }
