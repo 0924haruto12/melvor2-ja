@@ -26,6 +26,12 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist-release/pkg | Out-Null
           Copy-Item target/release/melvor2-ja.exe dist-release/pkg/
           Copy-Item README.md, LICENSE dist-release/pkg/
+          ./dist-release/pkg/melvor2-ja.exe --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (Select-String -Path dist-release/pkg/melvor2-ja.exe -Pattern "VCRUNTIME140" -Quiet) {
+            Write-Error "melvor2-ja.exe must not depend on the Visual C++ Redistributable"
+            exit 1
+          }
           Compress-Archive -Path dist-release/pkg/* -DestinationPath "dist-release/melvor2-ja-$safeRef-windows-x64.zip"
       - uses: actions/upload-artifact@v7
         with:
@@ -55,6 +61,7 @@ jobs:
             -output dist-release/pkg/melvor2-ja
           chmod +x dist-release/pkg/melvor2-ja
           codesign --force --sign - dist-release/pkg/melvor2-ja
+          ./dist-release/pkg/melvor2-ja --version
           cp packaging/install-mac.command dist-release/pkg/
           chmod +x dist-release/pkg/install-mac.command
           cp README.md LICENSE dist-release/pkg/
@@ -83,6 +90,7 @@ jobs:
           mkdir -p dist-release/pkg
           cp target/x86_64-unknown-linux-musl/release/melvor2-ja README.md LICENSE dist-release/pkg/
           chmod +x dist-release/pkg/melvor2-ja
+          ./dist-release/pkg/melvor2-ja --version
           tar -czf "dist-release/melvor2-ja-${SAFE_REF}-linux-x64.tar.gz" -C dist-release/pkg .
       - uses: actions/upload-artifact@v7
         with:

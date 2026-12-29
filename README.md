@@ -110,4 +110,4 @@ cargo build --release --locked
 
 ### ライセンス
 - ツールのコードは [MIT License](LICENSE) です。
-- `data/ja_dict.json` の翻訳データは MIT License の対象外です。
+- `data/ja_dict.json` はゲームの文章を翻訳したもので、原文の権利は権利者にあります。このため MIT License の対象には含めていません。このツールで使うことと、翻訳の改善を提案することは歓迎します。
