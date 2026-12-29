@@ -3,14 +3,15 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
+use melvor2_ja::backup::PatchState;
 use melvor2_ja::pck::PckIndex;
-use melvor2_ja::{backup, dict, ecfg, pck, po, steam};
+use melvor2_ja::{backup, dict, pck, po, steam};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "melvor2-ja",
     version,
-    about = "Melvor Idle 2 日本語化パッチ (クリーンルーム版)"
+    about = "Melvor Idle 2 日本語化パッチ（非公式）"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -58,12 +59,12 @@ enum Commands {
         #[arg(long)]
         dict: Option<PathBuf>,
     },
-    /// 編集した ja.po から ja_dict.json を取り込む
+    /// 編集した ja.po の訳を ja_dict.json に反映する
     ImportPo {
         /// 入力 ja.po
         #[arg(long)]
         po: PathBuf,
-        /// 出力先 ja_dict.json
+        /// 反映先 ja_dict.json（無ければ新しく作る）
         #[arg(long)]
         out: PathBuf,
     },
@@ -204,15 +205,14 @@ fn run_install(pck_arg: Option<&Path>, dict_arg: Option<&Path>, yes: bool) -> Re
     );
 
     let index = PckIndex::open(&pck_path)?;
-    let pb_entry = index
-        .find_entry(pck::PROJECT_BINARY_PATH)
-        .ok_or_else(|| format!("PCK に {} がありません", pck::PROJECT_BINARY_PATH))?;
-    let pb = index.read_entry(&pck_path, pb_entry)?;
-    let game_version = ecfg::read_game_version(&pb).unwrap_or_else(|| "不明".to_string());
+    let (state, game_version) = backup::inspect_patch_state(&pck_path, &index)?;
     println!("ゲームバージョン: {game_version}");
+    if state == PatchState::Foreign {
+        return Err(backup::FOREIGN_JAPANESE_MESSAGE.to_string());
+    }
 
     let en_text = read_en_po(&index, &pck_path)?;
-    let (ja_po, stats) = po::build_ja_po(&en_text, &ja_dict)?;
+    let (ja_po, stats) = po::build_ja_po(&en_text, &ja_dict, po::ItemNames::JapaneseWithEnglish)?;
     println!(
         "カバレッジ: {} / {} ({:.1}%)",
         stats.translated,
@@ -220,9 +220,24 @@ fn run_install(pck_arg: Option<&Path>, dict_arg: Option<&Path>, yes: bool) -> Re
         stats.coverage_pct()
     );
     println!("未翻訳 (英語フォールバック): {} 件", stats.missing);
+    if stats.translated == 0 {
+        return Err(
+            "この辞書の訳は、このゲームの文章に1件も当てはまりません。辞書かゲームのバージョンが違います。"
+                .to_string(),
+        );
+    }
+    if stats.coverage_pct() < 80.0 {
+        println!("警告: 訳の無い文章が多く、英語のまま残る部分が目立ちます。このツールの新しい版が出ていないか確認してください。");
+    }
 
-    if index.has_entry(pck::JA_PCK_PATH) {
-        println!("日本語化は既に適用されています。バックアップから再適用します。");
+    match state {
+        PatchState::Patched => {
+            println!("日本語化は既に適用されています。バックアップから再適用します。");
+        }
+        PatchState::Partial => {
+            println!("前回の適用が途中で終わっています。バックアップから適用し直します。");
+        }
+        PatchState::Clean | PatchState::Foreign => {}
     }
     if !yes && !confirm("日本語化を適用しますか?") {
         println!("キャンセルしました。");
@@ -271,33 +286,24 @@ fn run_status(pck_arg: Option<&Path>) -> Result<(), String> {
         index.entries().len()
     );
 
-    let pb_entry = index
-        .find_entry(pck::PROJECT_BINARY_PATH)
-        .ok_or_else(|| format!("PCK に {} がありません", pck::PROJECT_BINARY_PATH))?;
-    let pb = index.read_entry(&pck_path, pb_entry)?;
-    let game_version = ecfg::read_game_version(&pb).unwrap_or_else(|| "不明".to_string());
+    let (state, game_version) = backup::inspect_patch_state(&pck_path, &index)?;
     println!("ゲームバージョン: {game_version}");
-
-    let has_ja = index.has_entry(pck::JA_PCK_PATH);
-    let registered = ecfg::read_translations(&pb)
-        .map(|list| list.iter().any(|s| s == pck::JA_RES_PATH))
-        .unwrap_or(false);
-    let state = if has_ja && registered {
-        "適用済み"
-    } else if has_ja || registered {
-        "不完全 (再適用を推奨)"
-    } else {
-        "未適用"
+    let label = match state {
+        PatchState::Clean => "未適用",
+        PatchState::Patched => "適用済み",
+        PatchState::Partial => "不完全 (再適用を推奨)",
+        PatchState::Foreign => {
+            "このツールは未適用 (公式の日本語対応など、別の日本語データが入っています)"
+        }
     };
-    println!("日本語化: {state}");
+    println!("日本語化: {label}");
 
-    if has_ja {
-        match pck::verify_pck(&pck_path) {
+    match state {
+        PatchState::Patched | PatchState::Partial => match pck::verify_pck(&pck_path) {
             Ok(()) => println!("検証: OK"),
             Err(e) => println!("検証: NG ({e})"),
-        }
-    } else {
-        println!("検証: 未適用");
+        },
+        PatchState::Clean | PatchState::Foreign => println!("検証: 対象外"),
     }
 
     match backup::backup_dir_for(&pck_path) {
@@ -363,7 +369,8 @@ fn run_export_po(pck_arg: &Path, out: &Path, dict_arg: Option<&Path>) -> Result<
     let ja_dict = load_dict(dict_arg)?;
     let index = PckIndex::open(&pck_path)?;
     let en_text = read_en_po(&index, &pck_path)?;
-    let (ja_po, stats) = po::build_ja_po(&en_text, &ja_dict)?;
+    // Item names stay Japanese-only here so that English never reaches the dictionary.
+    let (ja_po, stats) = po::build_ja_po(&en_text, &ja_dict, po::ItemNames::Japanese)?;
 
     if let Some(parent) = out.parent() {
         if !parent.as_os_str().is_empty() {
@@ -386,12 +393,18 @@ fn run_export_po(pck_arg: &Path, out: &Path, dict_arg: Option<&Path>) -> Result<
 }
 
 fn run_import_po(po_path: &Path, out: &Path) -> Result<(), String> {
-    let existing_version = dict::load_from_file(out)
-        .ok()
-        .map(|d| d.source_game_version)
-        .filter(|v| !v.is_empty());
-    let ja_dict = dict::import_from_po(po_path, out, existing_version)?;
+    let (ja_dict, stats) = dict::import_from_po(po_path, out)?;
     println!("辞書を書き出しました: {}", out.display());
+    println!(
+        "追加 {} 件 / 変更 {} 件 / 変更なし {} 件 / PO に訳が無いため元の訳を保持 {} 件",
+        stats.added, stats.updated, stats.unchanged, stats.kept
+    );
+    if stats.fuzzy_skipped > 0 {
+        println!(
+            "警告: 要確認 (fuzzy) の付いた {} 件は取り込んでいません。訳を確認して印を外してから、もう一度実行してください。",
+            stats.fuzzy_skipped
+        );
+    }
     println!("エントリ数: {}", ja_dict.entries.len());
     Ok(())
 }

@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::ecfg;
 use crate::pck::{self, PckIndex, JA_PCK_PATH, PROJECT_BINARY_PATH};
+use crate::po;
 
 pub const PATCHER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const BACKUP_PCK_NAME: &str = "Melvor2.pck.orig";
@@ -153,10 +154,25 @@ pub struct BackupMeta {
     pub patcher_version: String,
 }
 
+/// Resolve symlinks even when the file itself is missing, so that a deleted
+/// PCK still maps to the backup taken while it existed.
+fn resolve_path(path: &Path) -> PathBuf {
+    if let Ok(resolved) = fs::canonicalize(path) {
+        return resolved;
+    }
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    absolute
+        .ancestors()
+        .skip(1)
+        .find_map(|ancestor| {
+            let resolved = fs::canonicalize(ancestor).ok()?;
+            Some(resolved.join(absolute.strip_prefix(ancestor).ok()?))
+        })
+        .unwrap_or(absolute)
+}
+
 fn normalized_path_key(pck_path: &Path) -> String {
-    let resolved = fs::canonicalize(pck_path)
-        .or_else(|_| std::path::absolute(pck_path))
-        .unwrap_or_else(|_| pck_path.to_path_buf());
+    let resolved = resolve_path(pck_path);
     let mut s = resolved.to_string_lossy().into_owned();
     if cfg!(windows) {
         if let Some(stripped) = s.strip_prefix(r"\\?\") {
@@ -238,7 +254,30 @@ fn write_meta(backup_dir: &Path, meta: &BackupMeta) -> Result<(), String> {
     })
 }
 
-fn inspect_patch_state(pck_path: &Path, index: &PckIndex) -> Result<(bool, bool, String), String> {
+/// Japanese locale data found in a PCK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchState {
+    /// No Japanese data.
+    Clean,
+    /// This tool's `ja.po` is present and registered.
+    Patched,
+    /// Only one half of this tool's patch is present.
+    Partial,
+    /// Japanese data that this tool did not write, e.g. an official translation.
+    Foreign,
+}
+
+fn is_japanese_locale(res_path: &str) -> bool {
+    let file = res_path.rsplit('/').next().unwrap_or(res_path);
+    let stem = file.split('.').next().unwrap_or(file).to_ascii_lowercase();
+    stem == "ja" || stem.starts_with("ja_") || stem.starts_with("ja-")
+}
+
+/// Inspect the patch state and game version of a PCK.
+pub fn inspect_patch_state(
+    pck_path: &Path,
+    index: &PckIndex,
+) -> Result<(PatchState, String), String> {
     let entry = index.find_entry(PROJECT_BINARY_PATH).ok_or_else(|| {
         format!(
             "PCK に {PROJECT_BINARY_PATH} がありません: {}",
@@ -246,17 +285,31 @@ fn inspect_patch_state(pck_path: &Path, index: &PckIndex) -> Result<(bool, bool,
         )
     })?;
     let pb = index.read_entry(pck_path, entry)?;
-    let has_entry = index.has_entry(JA_PCK_PATH);
-    let has_reg = ecfg::read_translations(&pb)
-        .map(|list| list.iter().any(|s| s == ecfg::JA_RES_PATH))
-        .unwrap_or(false);
     let version = ecfg::read_game_version(&pb).unwrap_or_else(|| "unknown".to_string());
-    Ok((has_entry, has_reg, version))
+    let translations = ecfg::read_translations(&pb).unwrap_or_default();
+    let registered = translations.iter().any(|s| s == ecfg::JA_RES_PATH);
+    let other_japanese = translations
+        .iter()
+        .any(|s| s != ecfg::JA_RES_PATH && is_japanese_locale(s));
+
+    let state = match index.find_entry(JA_PCK_PATH) {
+        _ if other_japanese => PatchState::Foreign,
+        Some(ja) if !po::is_generated_ja_po(&index.read_entry(pck_path, ja)?) => {
+            PatchState::Foreign
+        }
+        Some(_) if registered => PatchState::Patched,
+        None if !registered => PatchState::Clean,
+        _ => PatchState::Partial,
+    };
+    Ok((state, version))
 }
+
+/// Shown when the game already ships Japanese data.
+pub const FOREIGN_JAPANESE_MESSAGE: &str = "このゲームには、このツール以外の日本語データが既に入っています（公式の日本語対応、または別の日本語化の可能性があります）。上書きを避けるため、適用しません。";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallMode {
-    /// The target had no `Locale/ja.po` or registration; a fresh backup was taken first.
+    /// The target had no Japanese data; a fresh backup was taken first.
     FreshBackup,
     /// The target was already patched; re-patched from the verified clean backup.
     RepatchFromBackup,
@@ -293,8 +346,8 @@ fn validate_clean_backup(
     let meta = read_meta_from(backup_dir)?;
     let backup_sha = sha256_file(backup_pck)?;
     let backup_index = PckIndex::open(backup_pck)?;
-    let (b_entry, b_reg, backup_version) = inspect_patch_state(backup_pck, &backup_index)?;
-    if b_entry || b_reg {
+    let (backup_state, backup_version) = inspect_patch_state(backup_pck, &backup_index)?;
+    if backup_state != PatchState::Clean {
         return Err("バックアップが未パッチの PCK ではないため使用できません".to_string());
     }
     if backup_version != expected_version {
@@ -317,19 +370,22 @@ pub(crate) fn install_into_dir(
     ja_po_bytes: &[u8],
     backup_dir: &Path,
 ) -> Result<InstallResult, String> {
+    let backup_pck = backup_dir.join(BACKUP_PCK_NAME);
+
+    let target_index = PckIndex::open(pck_path)?;
+    let (target_state, target_version) = inspect_patch_state(pck_path, &target_index)?;
+    if target_state == PatchState::Foreign {
+        return Err(FOREIGN_JAPANESE_MESSAGE.to_string());
+    }
     fs::create_dir_all(backup_dir).map_err(|e| {
         format!(
             "バックアップフォルダを作成できません ({}): {e}",
             backup_dir.display()
         )
     })?;
-    let backup_pck = backup_dir.join(BACKUP_PCK_NAME);
-
-    let target_index = PckIndex::open(pck_path)?;
-    let (has_entry, has_reg, target_version) = inspect_patch_state(pck_path, &target_index)?;
     let pck_key = normalized_path_key(pck_path);
 
-    let (source_pck, mode, original_sha256, preserve_meta) = if !has_entry && !has_reg {
+    let (source_pck, mode, original_sha256, preserve_meta) = if target_state == PatchState::Clean {
         // Fresh backup of the clean target (covers first install and Steam updates).
         let original_sha = sha256_file(pck_path)?;
         copy_atomic(pck_path, &backup_pck)?;
@@ -351,7 +407,7 @@ pub(crate) fn install_into_dir(
             original_sha,
             None,
         )
-    } else if has_entry != has_reg {
+    } else if target_state == PatchState::Partial {
         // Partially patched or corrupted PCK: recover from verified clean backup if possible.
         let (backup_sha, _) = validate_clean_backup(&backup_pck, backup_dir, &target_version)
             .map_err(|e| format!("部分的にパッチされた PCK を検出しました。{e}"))?;
@@ -453,8 +509,8 @@ pub(crate) fn restore_from_dir(
         }
     }
     let backup_index = PckIndex::open(&backup_pck)?;
-    let (b_entry, b_reg, backup_version) = inspect_patch_state(&backup_pck, &backup_index)?;
-    if b_entry || b_reg {
+    let (backup_state, backup_version) = inspect_patch_state(&backup_pck, &backup_index)?;
+    if backup_state != PatchState::Clean {
         return Err("バックアップがパッチ適用済みの PCK のため復元できません".to_string());
     }
 
@@ -479,10 +535,10 @@ pub(crate) fn restore_from_dir(
             if let Ok(target_index) = PckIndex::open(pck_path) {
                 let state = inspect_patch_state(pck_path, &target_index);
                 match state {
-                    Ok((has_entry, has_reg, target_version)) => {
-                        if !has_entry && !has_reg {
+                    Ok((target_state, target_version)) => {
+                        if matches!(target_state, PatchState::Clean | PatchState::Foreign) {
                             return Err(
-                                "対象の Melvor2.pck は未パッチかつバックアップと異なります（Steam アップデートされた可能性があります）。古いバージョンへ巻き戻すのを防ぐため復元を中止しました。強制的に復元する場合は --force を指定してください。"
+                                "対象の Melvor2.pck にはこのツールのパッチが無く、バックアップとも異なります（Steam アップデートされた可能性があります）。古いバージョンへ巻き戻すのを防ぐため復元を中止しました。強制的に復元する場合は --force を指定してください。"
                                     .to_string(),
                             );
                         }
@@ -530,6 +586,21 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A `ja.po` as this tool writes it.
+    fn generated_po(translation: &str) -> Vec<u8> {
+        let mut dict = crate::dict::JaDict::empty_for_tests();
+        dict.entries
+            .insert(po::entry_hash(None, "SYNTHETIC"), translation.to_string());
+        po::build_ja_po(
+            "msgid \"SYNTHETIC\"\nmsgstr \"\"\n",
+            &dict,
+            po::ItemNames::JapaneseWithEnglish,
+        )
+        .unwrap()
+        .0
+        .into_bytes()
     }
 
     #[test]
@@ -594,9 +665,8 @@ mod tests {
         let clean_v1 = build_clean_pck("0.11.9", Some("alpha.7"), &[]);
         fs::write(&target, &clean_v1).unwrap();
         let clean_sha = sha256_bytes(&clean_v1);
-        let po_v1 = b"# v1\nmsgid \"\"\nmsgstr \"Language: ja\\n\"\n";
-        let po_v2 =
-            b"# v2\nmsgid \"\"\nmsgstr \"Language: ja\\nPlural-Forms: nplurals=1; plural=0;\\n\"\n";
+        let po_v1 = &generated_po("一つ目");
+        let po_v2 = &generated_po("二つ目");
 
         // Fresh install on a clean target creates a backup.
         let r1 = install_into_dir(&target, po_v1, &backups).unwrap();
@@ -620,7 +690,7 @@ mod tests {
         );
         pck::verify_pck(&target).unwrap();
         let idx = PckIndex::open(&target).unwrap();
-        assert_eq!(idx.read_entry_by_name(JA_PCK_PATH).unwrap(), po_v2);
+        assert_eq!(&idx.read_entry_by_name(JA_PCK_PATH).unwrap(), po_v2);
 
         // Safe restore puts the original PCK back.
         let restored = restore_from_dir(&target, false, &backups).unwrap();
@@ -661,10 +731,88 @@ mod tests {
         fs::write(&target, build_clean_pck("1.0.0", None, &[])).unwrap();
         assert!(restore_from_dir(&target, false, &backups).is_err());
 
-        let result = install_into_dir(&target, b"ja", &backups).unwrap();
+        let result = install_into_dir(&target, &generated_po("訳"), &backups).unwrap();
         // Corrupt backup: restore must refuse.
         fs::write(&result.backup_path, b"corrupted").unwrap();
         assert!(restore_from_dir(&target, true, &backups).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn official_japanese_data_is_never_overwritten() {
+        let dir = temp_dir("foreign");
+        let target = dir.join("Melvor2.pck");
+        let backups = dir.join("backups");
+        fs::write(&target, build_clean_pck("1.0.0", None, &[])).unwrap();
+        install_into_dir(&target, &generated_po("訳"), &backups).unwrap();
+        let state = |path: &Path| {
+            inspect_patch_state(path, &PckIndex::open(path).unwrap())
+                .unwrap()
+                .0
+        };
+        assert_eq!(state(&target), PatchState::Patched);
+        assert_eq!(state(&backups.join(BACKUP_PCK_NAME)), PatchState::Clean);
+
+        // A later game version ships its own Locale/ja.po.
+        let clean_v2 = dir.join("v2.pck");
+        fs::write(&clean_v2, build_clean_pck("2.0.0", None, &[])).unwrap();
+        let official_po = "#\nmsgid \"\"\nmsgstr \"\"\n\"Language: ja\\n\"\n";
+        pck::patch_pck(&clean_v2, &target, official_po.as_bytes()).unwrap();
+        assert_eq!(state(&target), PatchState::Foreign);
+        let before = fs::read(&target).unwrap();
+        let backup_before = fs::read(backups.join(BACKUP_PCK_NAME)).unwrap();
+
+        let err = install_into_dir(&target, &generated_po("訳"), &backups).unwrap_err();
+        assert_eq!(err, FOREIGN_JAPANESE_MESSAGE);
+        let err = restore_from_dir(&target, false, &backups).unwrap_err();
+        assert!(err.contains("--force"));
+        assert_eq!(fs::read(&target).unwrap(), before);
+        assert_eq!(
+            fs::read(backups.join(BACKUP_PCK_NAME)).unwrap(),
+            backup_before
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn detects_japanese_locale_file_names() {
+        for path in [
+            "res://Locale/ja.po",
+            "res://Locale/ja_JP.po",
+            "res://Locale/ja-JP.translation",
+            "res://i18n/game/JA.po",
+        ] {
+            assert!(is_japanese_locale(path), "{path}");
+        }
+        for path in [
+            "res://Locale/en_GB.po",
+            "res://Locale/jam.po",
+            "res://ja/en.po",
+        ] {
+            assert!(!is_japanese_locale(path), "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_pck_behind_a_symlink_maps_to_the_same_backup() {
+        let dir = temp_dir("symlink");
+        let real = dir.join("real");
+        let link = dir.join("link");
+        fs::create_dir_all(real.join("game")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let target = real.join("game/Melvor2.pck");
+        fs::write(&target, b"pck").unwrap();
+
+        let key = normalized_path_key(&target);
+        let through_link = link.join("game/Melvor2.pck");
+        assert_eq!(normalized_path_key(&through_link), key);
+        fs::remove_file(&target).unwrap();
+        assert_eq!(normalized_path_key(&target), key);
+        assert_eq!(normalized_path_key(&through_link), key);
+        // The containing folder may be gone as well.
+        fs::remove_dir(real.join("game")).unwrap();
+        assert_eq!(normalized_path_key(&through_link), key);
         let _ = fs::remove_dir_all(dir);
     }
 }
